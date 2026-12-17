@@ -9,6 +9,18 @@ Turn the Espressif **ESP32-S31-Korvo-1 V1.1** into a Home Assistant voice assist
 
 Tested with ESPHome 2026.12.1 and ESP-IDF 6.1.1.
 
+## In action
+
+The board with the LCD sub board as a kitchen display (my own dashboard, not included in this repo), with the voice assistant and media player from this repo running alongside:
+
+| Media player with spectrum | Media player with Geiss-style visualizer |
+|---|---|
+| ![Media player with spectrum](docs/images/media-spectrum.jpg) | ![Media player with Geiss-style visualizer](docs/images/media-geiss.jpg) |
+
+| Doorbell camera (pops up on motion or ring) | Home battery dashboard |
+|---|---|
+| ![Doorbell camera](docs/images/camera.jpg) | ![Home battery dashboard](docs/images/dashboard-now.jpg) |
+
 ## Hardware
 
 | Part | Connection |
@@ -75,10 +87,60 @@ audio_dac:
 
 Volume is mapped in dB (−45 dB … 0 dB) so the whole slider is usable. `id(codec).dump_registers()` logs all registers for debugging. The ES8389 has no hardware EQ; for more bass use the DSP settings of Music Assistant (per player).
 
+## Optional: music visualizer (`extras/visualizer`)
+
+`sb_visualizer.h` turns the microphone stream into a visualizer on an LVGL page: **spectrum** (24 bands, 100 Hz – 16 kHz), **Winamp-style** segmented bars, **oscilloscope** and a **Geiss-style** effect (warped feedback, waveform, cycling palette, beat flashes). Tap to switch views, long-press for Geiss full screen, tap to close. It draws into its own RGB565 buffer in PSRAM shown as an `lv_image`, so it does not need the LVGL canvas widget. Cost on the S31 is a few ms per frame at 20 fps.
+
+Because it listens through the microphone it shows what the room hears (speech moves the bars too), and it only runs while the microphone runs (wake word on).
+
+```yaml
+esphome:
+  includes:
+    - extras/visualizer/sb_visualizer.h
+  on_boot:
+    - priority: -100          # register before the microphone starts
+      then:
+        - lambda: |-
+            id(mic).add_data_callback([](const microphone::AudioCapture &c) {
+              if (c.stream_info.get_bits_per_sample() == 16)
+                sbspec::feed(c.data.data(), c.data.size(), c.stream_info.get_channels());
+            });
+
+globals:
+  - id: vis_mode
+    type: int
+    restore_value: true
+    initial_value: "0"
+
+interval:
+  - interval: 50ms
+    then:
+      - lambda: |-
+          if (sbspec::fullscreen_active()) sbspec::update_full();
+          else if (/* your page with the box is visible */ true)
+            sbspec::update(id(vis_box), id(vis_mode));
+
+lvgl:
+  # ... inside a page:
+  #   - obj:
+  #       id: vis_box
+  #       width: 748
+  #       height: 112
+  #       bg_opa: TRANSP
+  #       border_width: 0
+  #       pad_all: 0
+  #       on_click:
+  #         - lambda: 'if (!sbspec::fullscreen_active()) id(vis_mode) = (id(vis_mode) + 1) % 4;'
+  #       on_long_press:
+  #         - lambda: 'sbspec::fullscreen(true);'
+```
+
+Note: `sbspec::update()` takes the box's `lv_obj_t *`; for a plain `obj` widget that is simply `id(vis_box)`. Only update while the page is visible, otherwise the CPU draws for nothing. Close the full screen view (`sbspec::fullscreen(false)`) when something else needs the screen, e.g. a doorbell popup.
+
 ## Credits and license
 
 - ES8389 register sequences and clock coefficients: Espressif [esp_codec_dev](https://github.com/espressif/esp-adf/tree/master/components/esp_codec_dev) (Apache-2.0), see `NOTICE`.
 - Many thanks to **Sergio Gasquez** ([@SergioGasquez](https://github.com/SergioGasquez)) for the Rust [korvo-voice-assistant](https://github.com/SergioGasquez/korvo-voice-assistant) project and its es8389 driver. It was the first working voice setup on this board I could find, and it showed the way on the hard parts: the codec needs a running BCLK while it is configured, the first I2C transfer after power-up can fail, and the 48 kHz clock settings.
 - Licensed under the Apache License 2.0.
 
-Issues and pull requests welcome. Wanted: other sample rates, TDM mode, echo cancellation with `dac_reference: true`, the LCD sub board as an example.
+Issues and pull requests welcome. Wanted: other sample rates, TDM mode, echo cancellation with `dac_reference: true` (would also give the visualizer the clean playback signal), the LCD sub board as an example.
