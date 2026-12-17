@@ -72,6 +72,11 @@ The driver reads the chip ID up to three times before writing.
 ### 6. Shutdown
 A restart while recording can leave I2S DMA running (ESP-IDF on the S31), so the assistant, wake word and microphone are stopped in `on_shutdown`.
 
+### 7. Several access points with the same SSID
+ESPHome only switches to another AP when the WiFi link itself drops, or when a periodic roaming scan (every 5 min, skipped while audio plays or when the signal is better than −49 dBm) finds one at least 10 dB stronger. An AP that stays on the air but loses its uplink therefore keeps the board connected to WiFi but cut off from Home Assistant. The example YAML shows the AP (BSSID) and signal as diagnostic entities, reconnects WiFi after 3 minutes without Home Assistant, and reboots after 15 (`api: reboot_timeout`). If the broken AP is still the strongest the board may pick it again, so the real fix is that AP; the BSSID tells you which one.
+
+With the visualizer, call `sbspec::set_offline("NO HOME ASSISTANT")` (and `nullptr` when connected again) so the flat view is explained on screen.
+
 ## ES8389 component
 
 ```yaml

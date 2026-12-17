@@ -75,6 +75,11 @@ struct State {
   float scope_amp = 2000.0f;
 };
 static State *st_ = nullptr;
+static const char *offline_ = nullptr;  // message shown in the box during a network problem (nullptr = none)
+
+/// Pass the network status; the text stays visible in the box as long as it is not nullptr.
+/// Useful because without Home Assistant there is no music and the microphone stops, so the view goes flat.
+inline void set_offline(const char *msg) { offline_ = msg; }
 
 // Geiss: own low-resolution buffer per view (box: 2x2 blocks, full screen: 4x4 blocks)
 struct Geiss {
@@ -408,7 +413,13 @@ inline void update(lv_obj_t *box, int mode) {
     if (mode == 2 || mode == 3) for (int i = 0; i < s.W * s.H; i++) s.fb[i] = 0;
     s.last_mode = mode;
   }
-  if (s.lbl_frames > 0 && --s.lbl_frames == 0) lv_obj_set_hidden(s.lbl, true);
+  if (offline_ != nullptr) {  // network problem: keep the message visible
+    if (strcmp(lv_label_get_text(s.lbl), offline_) != 0) lv_label_set_text(s.lbl, offline_);
+    lv_obj_set_hidden(s.lbl, false);
+    s.lbl_frames = 1;  // hidden again one frame after recovery
+  } else if (s.lbl_frames > 0 && --s.lbl_frames == 0) {
+    lv_obj_set_hidden(s.lbl, true);
+  }
 
   analyse_(s);
   switch (mode) {

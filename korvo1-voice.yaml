@@ -57,6 +57,7 @@ logger:
 api:
   encryption:
     key: !secret api_key
+  reboot_timeout: 15min      # no Home Assistant for 15 min (and the WiFi reconnect below did not help): reboot
 
 ota:
   - platform: esphome
@@ -64,6 +65,45 @@ ota:
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
+
+# Network diagnostics: which access point (useful with several APs on one SSID) and how strong.
+sensor:
+  - platform: wifi_signal
+    name: "WiFi signal"
+    update_interval: 60s
+    entity_category: diagnostic
+
+text_sensor:
+  - platform: wifi_info
+    bssid:
+      name: "WiFi access point (BSSID)"
+      entity_category: diagnostic
+
+# Self-healing: WiFi associated but no Home Assistant for 3 minutes (e.g. an AP that lost its uplink).
+# ESPHome only changes AP when the WiFi link itself drops, so force a reconnect and a fresh scan.
+script:
+  - id: wifi_reconnect
+    mode: single
+    then:
+      - wifi.disable:
+      - delay: 3s
+      - wifi.enable:
+
+interval:
+  - interval: 30s
+    then:
+      - lambda: |-
+          static uint32_t since = 0;
+          static bool done = false;
+          const bool wifi_ok = wifi::global_wifi_component->is_connected();
+          const bool ha_ok = api::global_api_server->is_connected();
+          if (!wifi_ok || ha_ok) { since = 0; done = false; return; }
+          if (since == 0) since = millis();
+          if (!done && millis() - since > 180000) {
+            done = true;
+            ESP_LOGW("network", "WiFi connected but no Home Assistant for 3 min: reconnecting WiFi");
+            id(wifi_reconnect).execute();
+          }
 
 i2c:
   sda: GPIO0
