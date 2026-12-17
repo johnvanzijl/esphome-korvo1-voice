@@ -1,0 +1,274 @@
+# =====================================================================
+#  ESP32-S31-Korvo-1 V1.1 as a Home Assistant voice assistant + media player
+#
+#  - On-device wake word (micro_wake_word: "Okay Nabu" / "Hey Jarvis")
+#  - Assist pipeline via Home Assistant, answers played on the board's speakers
+#  - Media player (Music Assistant / HA) at 48 kHz, stereo music, mono announcements with ducking
+#  - Audio codec: ES8389 via the external component in components/es8389
+#
+#  Pins (from Espressif esp-bsp esp32_s31_korvo_1):
+#    I2S BCLK GPIO3 · LRCK GPIO4 · DOUT GPIO5 (to codec) · DIN GPIO6 (from codec) · no MCLK
+#    Speaker amplifiers (2x NS4150B) enable GPIO7 · codec on I2C GPIO0/1, address 0x10
+#
+#  Tested with ESPHome 2026.12.1 / ESP-IDF 6.1.1. See README.md for the pitfalls.
+# =====================================================================
+
+esphome:
+  name: korvo1-voice
+  friendly_name: Korvo-1 Voice
+  on_shutdown:
+    # Known ESP-IDF issue on the S31: a restart while recording can leave I2S DMA running.
+    # Stop the assistant and the microphone first.
+    - priority: 900
+      then:
+        - voice_assistant.stop:
+        - micro_wake_word.stop:
+        - microphone.stop_capture: mic
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [es8389]
+  # or straight from GitHub:
+  # - source: github://johnvanzijl/esphome-korvo1-voice
+  #   components: [es8389]
+
+esp32:
+  variant: ESP32S31
+  flash_size: 16MB
+  framework:
+    type: esp-idf          # ESP32-S31 needs ESP-IDF 6.1+ (default since ESPHome 2026.12)
+    advanced:
+      # Early boards carry "uncalibrated" engineering-sample chips (ESP32-S31 rev 0.0). Those sometimes
+      # crash once on the very first boot after power-on (CPU_LOCKUP_RESET in esp_ocode_calib_init) and
+      # then boot fine. With OTA rollback enabled that crash marks a freshly flashed firmware as bad and
+      # the chip rolls back to the old firmware every time. safe_mode stays active.
+      enable_ota_rollback: false
+
+psram:
+  mode: octal
+  speed: 200MHZ
+
+logger:
+  level: DEBUG
+  hardware_uart: UART0     # the USB-UART port of the Korvo-1
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+i2c:
+  sda: GPIO0
+  scl: GPIO1
+  frequency: 400kHz
+
+# ---------------------------------------------------------------- audio codec
+audio_dac:
+  - platform: es8389
+    id: codec
+    sample_rate: 48000       # whole I2S bus at 48 kHz (BCLK = 32 x 48 kHz = 1.536 MHz)
+    bits_per_sample: 16bit   # 16-bit slots; 32-bit slots gave noise
+    dac_reference: false     # right ADC channel = 2nd microphone
+    mic_gain: 24.5DB
+    pa_pin: GPIO7
+
+i2s_audio:
+  - id: i2s_bus
+    i2s_bclk_pin: GPIO3
+    i2s_lrclk_pin: GPIO4
+    full_duplex: true        # microphone and speaker share the clocks (ESPHome 2026.11+)
+
+microphone:
+  - platform: i2s_audio
+    id: mic
+    i2s_audio_id: i2s_bus
+    adc_type: external
+    i2s_din_pin: GPIO6
+    sample_rate: 48000
+    use_apll: true           # REQUIRED for stable 48 kHz: exact clock from the audio PLL (see README)
+    bits_per_sample: 16bit
+    channel: stereo          # left = mic 1, right = mic 2
+  # wake word and assist want 16 kHz mono: left channel resampled 48 -> 16 kHz
+  - platform: resampler
+    id: mic16
+    microphone:
+      microphone: mic
+      channels: 0
+    bits_per_sample: 16
+    sample_rate: 16000
+
+speaker:
+  - platform: i2s_audio
+    id: spk
+    i2s_audio_id: i2s_bus
+    dac_type: external
+    i2s_dout_pin: GPIO5
+    sample_rate: 48000
+    use_apll: true           # same clock source as the microphone
+    bits_per_sample: 16bit
+    channel: stereo          # two speaker outputs (2x NS4150B)
+    audio_dac: codec
+    buffer_duration: 1s
+    timeout: never           # keep the I2S clock running: without BCLK the ES8389 goes to standby
+  # Mixer: music and announcements at the same time; music is ducked during speech.
+  - platform: mixer
+    id: mixer_out
+    output_speaker: spk
+    num_channels: 2          # mono sources (announcements) are played on both channels
+    source_speakers:
+      - id: mix_announcement
+        timeout: never
+        buffer_duration: 500ms
+      - id: mix_media
+        timeout: never
+        buffer_duration: 500ms
+  - platform: resampler
+    id: resampler_announcement
+    output_speaker: mix_announcement
+    sample_rate: 48000
+  - platform: resampler
+    id: resampler_media
+    output_speaker: mix_media
+    sample_rate: 48000
+
+media_player:
+  - platform: speaker
+    id: mp
+    name: "Media player"
+    volume_increment: 0.05
+    volume_min: 0.0          # the dB curve lives in the ES8389 driver (-45 dB .. 0 dB)
+    volume_max: 1.0
+    announcement_pipeline:
+      speaker: resampler_announcement
+      format: FLAC
+      num_channels: 1
+      sample_rate: 48000
+    media_pipeline:
+      speaker: resampler_media
+      format: FLAC
+      num_channels: 2
+      sample_rate: 48000
+    on_announcement:
+      - mixer_speaker.apply_ducking:
+          id: mix_media
+          decibel_reduction: 20
+          duration: 0.0s
+    on_state:
+      - if:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - not:
+                  media_player.is_announcing:
+          then:
+            - mixer_speaker.apply_ducking:
+                id: mix_media
+                decibel_reduction: 0
+                duration: 1.0s
+
+# ---------------------------------------------------------------- voice
+micro_wake_word:
+  id: mww
+  microphone: mic16
+  stop_after_detection: false
+  models:
+    - model: okay_nabu
+      id: okay_nabu
+    - model: hey_jarvis
+      id: hey_jarvis
+  vad:
+  on_wake_word_detected:
+    - mixer_speaker.apply_ducking:
+        id: mix_media
+        decibel_reduction: 20
+        duration: 0.0s
+    - voice_assistant.start:
+        wake_word: !lambda return wake_word;
+
+voice_assistant:
+  id: va
+  microphone: mic16
+  media_player: mp
+  micro_wake_word: mww
+  noise_suppression_level: 2
+  auto_gain: 31dBFS
+  volume_multiplier: 2.0
+  on_client_connected:
+    # Start the I2S TX side (speaker) with the right format: it drives BCLK/LRCK in full duplex.
+    # The speaker plays silence and keeps running (timeout: never).
+    - lambda: |-
+        id(spk).set_audio_stream_info(audio::AudioStreamInfo(16, 2, 48000));
+        id(spk).start();
+    - delay: 500ms
+    # The ES8389 takes its clock from BCLK and is in standby without it. During setup() the I2S clock is
+    # not running yet, so configure the codec again now that the clock runs.
+    - lambda: id(codec).reinit();
+    - delay: 300ms
+    - if:
+        condition:
+          switch.is_on: voice_enabled
+        then:
+          - micro_wake_word.start:
+  on_client_disconnected:
+    - voice_assistant.stop:
+    - micro_wake_word.stop:
+  on_end:
+    # listen for the wake word again after an answer
+    - wait_until:
+        not:
+          voice_assistant.is_running:
+    - wait_until:
+        not:
+          media_player.is_announcing:
+    - mixer_speaker.apply_ducking:
+        id: mix_media
+        decibel_reduction: 0
+        duration: 1.0s
+    - if:
+        condition:
+          and:
+            - switch.is_on: voice_enabled
+            - api.connected:
+        then:
+          - micro_wake_word.start:
+  on_error:
+    - logger.log:
+        level: WARN
+        format: "Voice assistant error: %s - %s"
+        args: [code.c_str(), message.c_str()]
+
+switch:
+  - platform: template
+    id: voice_enabled
+    name: "Voice assistant"
+    icon: mdi:microphone-message
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - if:
+          condition:
+            api.connected:
+          then:
+            - micro_wake_word.start:
+    on_turn_off:
+      - voice_assistant.stop:
+      - micro_wake_word.stop:
+
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_led
+    name: "Status LED"
+    pin: GPIO37
+    num_leds: 1
+    chipset: WS2812
+    channel_colors: GRB
+    restore_mode: ALWAYS_OFF
